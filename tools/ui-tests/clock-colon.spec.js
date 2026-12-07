@@ -5,7 +5,8 @@ test.use({ timezoneId: 'UTC' });
 // The clock's colon used to blink with an infinite CSS animation. A running animation makes the browser produce a frame on
 // every display refresh (120 a second on a 120 Hz phone) even though the colon changes only once a second, which kept the
 // panel at several times the CPU it needs. The clock dims the colon itself on odd seconds, from its own tick, and the
-// change fades over the second with an opacity transition, which the compositor runs without the page's main thread.
+// change fades over the second on the charts' frames (a few dozen a second), not with a CSS transition, which the WebView
+// would also run at the display's full refresh rate.
 async function mountClock(page, iso) {
   await page.clock.install({ time: new Date(iso) });
   await page.goto('/panel/');
@@ -35,7 +36,7 @@ test('the clock colon has no running animation', async ({ page }) => {
 test('the colon is dimmed on odd seconds and bright on even ones', async ({ page }) => {
   const colon = await mountClock(page, '2026-01-01T12:15:00Z'); // second 0
   // the settled opacity: the fade towards it is finished at once
-  const opacity = () => colon.evaluate((el) => { el.getAnimations().forEach((a) => a.finish()); return Number(getComputedStyle(el).opacity); });
+  const opacity = async () => { await page.clock.runFor(1100); return colon.evaluate((el) => Number(getComputedStyle(el).opacity)); };
   const at = async (iso) => { await page.clock.setFixedTime(new Date(iso)); await page.evaluate(() => window.tickClock()); };
   expect(await opacity()).toBeCloseTo(0.55, 2);
   await at('2026-01-01T12:15:01Z');
@@ -48,16 +49,36 @@ test('the colon is dimmed on odd seconds and bright on even ones', async ({ page
 
 test('the colon fades between bright and dim over the second instead of switching', async ({ page }) => {
   const colon = await mountClock(page, '2026-01-01T12:15:00Z');
+  const opacity = () => colon.evaluate((el) => Number(getComputedStyle(el).opacity));
   await page.clock.setFixedTime(new Date('2026-01-01T12:15:01Z'));
   await page.evaluate(() => window.tickClock());
-  const fade = await colon.evaluate((el) => el.getAnimations().map((a) => ({
-    property: a.transitionProperty, duration: a.effect.getTiming().duration, iterations: a.effect.getTiming().iterations,
-  })));
-  expect(fade).toHaveLength(1);
-  expect(fade[0].property).toBe('opacity');
-  expect(fade[0].duration).toBeGreaterThanOrEqual(500);
-  expect(fade[0].duration).toBeLessThanOrEqual(1000);
-  expect(fade[0].iterations).toBe(1);
+  expect(await opacity(), 'starts from bright').toBeCloseTo(0.55, 2);
+  await page.clock.runFor(500);
+  const mid = await opacity();
+  expect(mid, 'EXPECTED: between bright and dim halfway | ACTUAL: ' + mid).toBeGreaterThan(0.25);
+  expect(mid).toBeLessThan(0.5);
+  await page.clock.runFor(600);
+  expect(await opacity(), 'settles at dim').toBeCloseTo(0.2, 2);
+  expect(await colon.evaluate((el) => el.style.opacity), 'the class sets the settled opacity').toBe('');
+});
+
+test('the fade runs on throttled frames, not a CSS transition at the display rate', async ({ page }) => {
+  const colon = await mountClock(page, '2026-01-01T12:15:00Z');
+  await page.clock.setFixedTime(new Date('2026-01-01T12:15:01Z'));
+  await page.evaluate(() => window.tickClock());
+  expect(await colon.evaluate((el) => el.getAnimations().length), 'no CSS transition or animation').toBe(0);
+  expect(await colon.evaluate((el) => getComputedStyle(el).transitionDuration)).toBe('0s');
+  const changes = await colon.evaluate(async (el) => {
+    const seen = new Set();
+    new MutationObserver(() => seen.add(el.style.opacity)).observe(el, { attributes: true, attributeFilter: ['style'] });
+    window.colonChanges = seen;
+    return 0;
+  });
+  expect(changes).toBe(0);
+  await page.clock.runFor(1100);
+  const n = await page.evaluate(() => window.colonChanges.size);
+  expect(n, 'EXPECTED: 15–40 opacity steps over the second | ACTUAL: ' + n).toBeGreaterThanOrEqual(15);
+  expect(n).toBeLessThanOrEqual(40);
   expect(await colon.evaluate((el) => getComputedStyle(el).willChange)).toBe('opacity');
 });
 
@@ -67,4 +88,14 @@ test('on e-ink the colon switches without a fade', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-01-01T12:15:01Z'));
   await page.evaluate(() => window.tickClock());
   expect(await colon.evaluate((el) => el.getAnimations().length)).toBe(0);
+  expect(await colon.evaluate((el) => el.style.opacity)).toBe('');
+});
+
+test('with reduced motion the colon switches at once', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const colon = await mountClock(page, '2026-01-01T12:15:00Z');
+  await page.clock.setFixedTime(new Date('2026-01-01T12:15:01Z'));
+  await page.evaluate(() => window.tickClock());
+  expect(await colon.evaluate((el) => Number(getComputedStyle(el).opacity))).toBeCloseTo(0.2, 2);
+  expect(await colon.evaluate((el) => el.style.opacity)).toBe('');
 });

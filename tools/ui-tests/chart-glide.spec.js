@@ -129,3 +129,17 @@ test('while a sample glides in, the newest point sits right of the edge and the 
   });
   expect(result).toEqual({ atStart: false, atEnd: true });
 });
+
+test('a gliding chart is drawn again once its newest point has moved a quarter pixel, not on every display frame', async ({ page }) => {
+  await openPanel(page);
+  const delays = await page.evaluate(async () => {
+    const m = await import('/panel/main.js');
+    const t = performance.now() + 1e9;
+    m.noteSample(t - 1000);
+    m.noteSample(t); // one sample a second
+    return { narrow: m.glideRedrawMs(6), wide: m.glideRedrawMs(25) }; // a step of 6 and of 25 device pixels
+  });
+  // 6 px a second: a quarter pixel every ~42 ms; 25 px a second: every 10 ms
+  expect(delays.narrow).toBeCloseTo(1000 / 24, 0);
+  expect(delays.wide).toBeCloseTo(10, 0);
+});

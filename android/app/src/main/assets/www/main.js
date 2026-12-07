@@ -668,10 +668,17 @@ const GLIDE_DEFAULT_MS = 1000;
 const GLIDE_MIN_MS = 250;   // a shorter gap is a burst (a reconnect replaying samples), not the sampling interval
 const GLIDE_MAX_MS = 5000;  // a longer one is a pause (offline, asleep)
 const GLIDE_SMOOTHING = 0.2;
+// A chart moves one step (a few pixels) per sample, a twentieth of a pixel per frame on a 120 Hz screen. Drawing every
+// frame makes the WebView compose the whole panel 120 times a second (well over a CPU core on a mid-range phone) for
+// motion nobody can see, so a chart is drawn again only once its points have moved a quarter of a device pixel.
+const GLIDE_QUANTUM_PX = 0.25;
+const FRAME_MS = 1000 / 120;
 let glideAt = -Infinity;    // performance.now() when the newest sample arrived
 let glideMs = GLIDE_DEFAULT_MS;
-const glidingCharts = new Map(); // canvas → [series, opts], drawn again on the next frame
+const glidingCharts = new Map(); // canvas → [series, opts], drawn again on the next glide frame
 let glideFrame = 0;
+let glideTimer = 0;
+let glideNextMs = null;     // while a glide frame draws: the soonest any of its charts needs drawing again
 
 /** Notes that a new PC sample arrived: the charts start gliding it in. */
 export function noteSample(now = performance.now()) {
@@ -688,13 +695,72 @@ export function chartShift(now = performance.now()) {
 
 export const chartIsGliding = (canvas) => glidingCharts.has(canvas);
 
-function glideTick() {
+/** How long until a chart whose step is stepPx device pixels has glided a quarter pixel further. */
+export const glideRedrawMs = (stepPx) => GLIDE_QUANTUM_PX * glideMs / Math.max(stepPx, GLIDE_QUANTUM_PX);
+
+// Fades. An element whose opacity changes (the clock's colon, once a second) fades on the same frames as the charts, a
+// few dozen a second, instead of with a CSS transition, which the WebView runs on every display refresh: 120 frames a
+// second for a change nobody could tell from 25.
+const FADE_MS = 1000;
+const FADE_FRAME_MS = 40;
+const fading = new Map(); // element → { from, to, at }
+const smoothstep = (p) => p * p * (3 - 2 * p); // ease-in-out
+
+/** Runs change() (which changes el's opacity, through its classes) and fades el from the opacity it had to the new one. */
+export function fadeOpacity(el, change, now = performance.now()) {
+  const from = Number(getComputedStyle(el).opacity);
+  el.style.removeProperty('opacity');
+  fading.delete(el);
+  change();
+  if (eInk || reducedMotion.matches || document.hidden) return;
+  const to = Number(getComputedStyle(el).opacity);
+  if (Math.abs(to - from) < 0.005) return;
+  el.style.opacity = String(from);
+  fading.set(el, { from, to, at: now });
+  scheduleGlide(FADE_FRAME_MS);
+}
+
+/** Moves every fade on to now; returns how long until the next fade frame (Infinity when none is left). */
+function stepFades(now) {
+  for (const [el, { from, to, at }] of fading) {
+    const p = (now - at) / FADE_MS;
+    if (p >= 1 || !el.isConnected) { el.style.removeProperty('opacity'); fading.delete(el); }
+    else el.style.opacity = (from + (to - from) * smoothstep(Math.max(0, p))).toFixed(3);
+  }
+  return fading.size ? FADE_FRAME_MS : Infinity;
+}
+
+function endFades() {
+  for (const el of fading.keys()) el.style.removeProperty('opacity');
+  fading.clear();
+}
+
+let glideDueAt = Infinity;
+function scheduleGlide(ms) {
+  if (glideFrame) return;
+  const due = performance.now() + ms;
+  if (glideTimer && due >= glideDueAt) return;
+  clearTimeout(glideTimer);
+  glideDueAt = due;
+  const frame = () => { glideTimer = 0; glideDueAt = Infinity; glideFrame = requestAnimationFrame(glideTick); };
+  // sleep through the frames that would change nothing, then draw on the display's next frame
+  if (ms <= FRAME_MS) frame(); else glideTimer = setTimeout(frame, ms - FRAME_MS);
+}
+
+function glideTick(now = performance.now()) {
   glideFrame = 0;
   const due = [...glidingCharts];
   glidingCharts.clear();
   // a hidden panel draws nothing; the next state after it shows again draws the charts and starts gliding again
-  if (document.hidden) return;
-  for (const [canvas, [series, opts]] of due) if (canvas.isConnected) chart(canvas, series, opts);
+  if (document.hidden) { endFades(); return; }
+  glideNextMs = stepFades(now);
+  try {
+    for (const [canvas, [series, opts]] of due) if (canvas.isConnected) chart(canvas, series, opts);
+  } finally {
+    const next = glideNextMs;
+    glideNextMs = null;
+    if (glidingCharts.size || fading.size) scheduleGlide(next);
+  }
 }
 
 /** Draws series as area charts. series: [{ data, color, max }] */
@@ -747,7 +813,9 @@ export function chart(canvas, series, opts = {}) {
   if (white) g.setLineDash([]);
   if (shift > 0 && rendered.length) {
     glidingCharts.set(canvas, [series, opts]);
-    if (!glideFrame) glideFrame = requestAnimationFrame(glideTick);
+    const ms = glideRedrawMs(step);
+    if (glideNextMs === null) scheduleGlide(ms); // drawn for a new state: start gliding
+    else glideNextMs = Math.min(glideNextMs, ms); // drawn by a glide frame: it schedules the next one
   }
 }
 

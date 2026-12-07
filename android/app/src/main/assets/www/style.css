@@ -428,9 +428,9 @@ body.night #navCard, body.night #navChip { display: none; }
   .clock { font-size: min(calc(var(--tf, .6) * 100cqh), 30cqw); }
   [dir="rtl"] .clock { font-size: min(calc(var(--tf, .6) * 100cqh), 25cqw); }
 }
-/* the tick dims the colon on odd seconds; it fades over the whole second, on the compositor (no main-thread frames) */
-.clock .colon { opacity: .55; margin: 0 .01em; transition: opacity 1s ease-in-out; will-change: opacity; }
-@media (prefers-reduced-motion: reduce) { .clock .colon { transition: none; } }
+/* the tick dims the colon on odd seconds and fades it over the second (fadeOpacity in main.js); its own layer keeps each
+   fade frame to the compositor */
+.clock .colon { opacity: .55; margin: 0 .01em; will-change: opacity; }
 .clock .colon.dim { opacity: .2; }
 .clock .sec { font-size: .2em; font-weight: 400; color: var(--muted); letter-spacing: 0; margin: .5em 0 0 .45em; }
 .clock .sec:empty { display: none; }
