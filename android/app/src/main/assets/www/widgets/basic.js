@@ -40,8 +40,8 @@ W.clock = {
           ap.textContent = h12 ? clockPeriod(now) : '';
           mm.textContent = pad(now.getMinutes());
           ss.textContent = cfg.display?.showSeconds === false ? '' : pad(now.getSeconds());
-          // the colon blinks once a second from here, not from a CSS animation: a running animation makes the browser draw a frame
-          // on every display refresh (120 a second on some phones) for something that changes once a second
+          // the colon blinks once a second from here, not from an infinite CSS animation, which makes the browser draw a frame on
+          // every display refresh (120 a second on some phones); the change fades with an opacity transition (style.css)
           colon.classList.toggle('dim', now.getSeconds() % 2 === 1);
           if (date) date.textContent = now.toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' });
           if (status && now.getSeconds() % 30 === 0) renderStatus(status, o); // battery
