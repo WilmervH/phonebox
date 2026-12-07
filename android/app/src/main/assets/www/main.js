@@ -661,8 +661,45 @@ export function whiteChartDash(index) {
   return index ? [2 + index, 3] : [];
 }
 
+// Smooth scrolling. A new sample starts one step right of the chart's edge and glides in over one sample interval, so the
+// charts move continuously instead of jumping a step once a second; they show the data one sample late for it. The
+// interval is measured, so an agent that samples more slowly glides more slowly. E-ink and reduced motion draw as before.
+const GLIDE_DEFAULT_MS = 1000;
+const GLIDE_MIN_MS = 250;   // a shorter gap is a burst (a reconnect replaying samples), not the sampling interval
+const GLIDE_MAX_MS = 5000;  // a longer one is a pause (offline, asleep)
+const GLIDE_SMOOTHING = 0.2;
+let glideAt = -Infinity;    // performance.now() when the newest sample arrived
+let glideMs = GLIDE_DEFAULT_MS;
+const glidingCharts = new Map(); // canvas → [series, opts], drawn again on the next frame
+let glideFrame = 0;
+
+/** Notes that a new PC sample arrived: the charts start gliding it in. */
+export function noteSample(now = performance.now()) {
+  const gap = now - glideAt;
+  if (gap >= GLIDE_MIN_MS && gap <= GLIDE_MAX_MS) glideMs += (gap - glideMs) * GLIDE_SMOOTHING;
+  glideAt = now;
+}
+
+/** How far right of its resting place the newest point is drawn, in steps: 1 when it arrives, 0 once it has glided in. */
+export function chartShift(now = performance.now()) {
+  if (eInk || reducedMotion.matches) return 0;
+  return Math.min(1, Math.max(0, 1 - (now - glideAt) / glideMs));
+}
+
+export const chartIsGliding = (canvas) => glidingCharts.has(canvas);
+
+function glideTick() {
+  glideFrame = 0;
+  const due = [...glidingCharts];
+  glidingCharts.clear();
+  // a hidden panel draws nothing; the next state after it shows again draws the charts and starts gliding again
+  if (document.hidden) return;
+  for (const [canvas, [series, opts]] of due) if (canvas.isConnected) chart(canvas, series, opts);
+}
+
 /** Draws series as area charts. series: [{ data, color, max }] */
 export function chart(canvas, series, opts = {}) {
+  glidingCharts.delete(canvas);
   if (!canvas.clientWidth) return;
   const [g, w, hh, dpr] = sizeCanvas(canvas);
   g.clearRect(0, 0, w, hh);
@@ -673,11 +710,14 @@ export function chart(canvas, series, opts = {}) {
     for (let i = 1; i < 4; i++) { const y = Math.round((hh * i) / 4) + 0.5; g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); }
   }
   const top = 4 * dpr, step = w / (HIST - 1);
+  const shift = chartShift();
   const rendered = (white ? series.map((s, i) => ({ ...s, dash: whiteChartDash(i) })) : series)
     .filter(s => s.data.length >= 2);
+  // the newest point sits shift steps right of the edge; the canvas cuts off what lies beyond it
+  const right = w + shift * step;
   const trace = ({ data, max = 1 }) => {
     max = max || 1;
-    const x0 = w - (data.length - 1) * step;
+    const x0 = right - (data.length - 1) * step;
     const y = v => hh - (Math.min(v, max) / max) * (hh - top);
     g.beginPath();
     g.moveTo(x0, y(data[0]));
@@ -687,7 +727,7 @@ export function chart(canvas, series, opts = {}) {
   // Draw all shading first so a higher series cannot paint over a different series' line.
   for (const s of rendered) {
     const x0 = trace(s);
-    g.lineTo(w, hh);
+    g.lineTo(right, hh);
     g.lineTo(x0, hh);
     g.closePath();
     const grad = g.createLinearGradient(0, 0, 0, hh);
@@ -705,6 +745,10 @@ export function chart(canvas, series, opts = {}) {
     g.stroke();
   }
   if (white) g.setLineDash([]);
+  if (shift > 0 && rendered.length) {
+    glidingCharts.set(canvas, [series, opts]);
+    if (!glideFrame) glideFrame = requestAnimationFrame(glideTick);
+  }
 }
 
 export function ringSvg(pct, elapsed) {
@@ -3903,6 +3947,7 @@ export function applyState(s, replayGen = null) {
     if (pc && (pc.seq == null || pc.seq !== histSeq || (pc.runId ?? null) !== histRunId)) {
       histSeq = pc.seq ?? null;
       histRunId = pc.runId ?? null;
+      noteSample();
       pushHist('cpu', pc.cpu);
       pushHist('gpu', pc.gpu?.util);
       pushHist('ram', pc.ramUsedGb);
